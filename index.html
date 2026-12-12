@@ -136,6 +136,20 @@
   .ft { position: absolute; font-family: Helvetica, Arial, "Liberation Sans", sans-serif; white-space: pre; line-height: 1.2; overflow: visible; }
   .ft-editor { position: absolute; z-index: 5; font-family: Helvetica, Arial, "Liberation Sans", sans-serif; line-height: 1.2; border: 1px dashed var(--accent); background: rgba(255,255,255,.8); resize: none; overflow: hidden; outline: none; margin: 0; white-space: pre-wrap; word-break: break-word; box-sizing: border-box; }
   .ft-handle { position: absolute; width: 9px; height: 9px; background: var(--accent); border: 1px solid #fff; border-radius: 2px; }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 20; }
+  .modal.hidden { display: none; }
+  .mbox { width: 440px; max-width: 92vw; background: #2d3138; color: #e7e9ec; border: 1px solid #434852; border-radius: 12px; padding: 18px 20px; box-shadow: 0 10px 40px rgba(0,0,0,.4); }
+  .mbox h3 { margin: 0 0 8px; font-size: 16px; }
+  .mbox p { margin: 0 0 12px; color: #a3aab4; font-size: 13px; }
+  .mbox label { display: flex; gap: 8px; align-items: center; padding: 4px 0; }
+  .mbox label.disabled { opacity: .45; }
+  .mrow { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+  .mbox .btn { color: #e7e9ec; border-color: #434852; }
+  .mbox .btn:hover { background: #3b4049; }
+  .mbox .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .pbar { height: 8px; background: #22262c; border-radius: 4px; overflow: hidden; margin: 12px 0 6px; }
+  .pbar div { height: 100%; width: 0; background: #6d97e8; transition: width .2s; }
+  #ocrStatus { font-size: 13px; color: #a3aab4; min-height: 18px; }
   .inkbox { position: absolute; outline: 1.5px dashed var(--accent); outline-offset: 2px; }
 </style>
 <link rel="manifest" href="manifest.webmanifest">
@@ -181,6 +195,10 @@
     <select id="fontSize" class="tsel" title="Schriftgröße" hidden>
       <option>8</option><option>9</option><option>10</option><option>11</option><option>12</option><option>14</option><option>16</option><option>18</option><option>20</option><option>24</option><option>28</option><option>36</option>
     </select>
+  </div>
+  <div class="group">
+    <button class="btn" id="btnOcr" title="Text in eingescannten Seiten erkennen (OCR)" disabled>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M8 10h8M8 14h5"/></svg>Text erkennen</button>
   </div>
   <div class="group">
     <button class="btn" id="btnUndo" title="Rückgängig (Strg+Z)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
@@ -231,6 +249,17 @@
     <footer>Autor <input id="author" placeholder="Ihr Name"></footer>
   </aside>
 </div>
+<div id="ocrModal" class="modal hidden"><div class="mbox">
+  <h3>Texterkennung (OCR)</h3>
+  <p>Erkennt Text in eingescannten Seiten (Deutsch und Englisch). Danach lässt sich der Text markieren, durchsuchen und kopieren. Beim Speichern wird eine unsichtbare Textebene über das Bild gelegt. Das PDF wird dabei nicht hochgeladen.</p>
+  <div id="ocrScopes">
+    <label id="lblEmpty"><input type="radio" name="ocrScope" value="empty" checked> <span id="ocrEmptyTxt">Alle Seiten ohne Text</span></label>
+    <label id="lblCurrent"><input type="radio" name="ocrScope" value="current"> <span id="ocrCurTxt">Nur die aktuelle Seite</span></label>
+  </div>
+  <div id="ocrProgress" hidden><div class="pbar"><div id="ocrBar"></div></div></div>
+  <div id="ocrStatus"></div>
+  <div class="mrow"><button class="btn" id="ocrCancel">Abbrechen</button><button class="btn primary" id="ocrStart">Starten</button></div>
+</div></div>
 <input type="file" id="fileInput" accept="application/pdf,.pdf" hidden>
 <div id="toast"></div>
 <div id="loading">Wird geladen …</div>
@@ -444,6 +473,7 @@ async function openBytes(bytes, name, handle, keepView) {
     if (zoomMode && !keepView) fitZoom(zoomMode);
     $('empty').style.display = 'none';
     $('btnSave').disabled = $('btnSaveAs').disabled = !canWrite;
+    $('btnOcr').disabled = false; ocrWords = new Map();
     dirty = false; updateTitle(); refreshAll();
     if (keepView) viewer.scrollTop = scrollRatio * viewer.scrollHeight;
   } catch (e) {
@@ -1316,6 +1346,114 @@ function drawSearch() {
 $('search').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); runSearch(e.shiftKey); } if (e.key === 'Escape') { $('search').value = ''; runSearch(); $('search').blur(); } });
 $('search').addEventListener('input', () => { searchState = null; if (!$('search').value) { $('searchInfo').textContent = ''; drawSearch(); } });
 
+/* ===== Texterkennung (OCR) ===== */
+let Tess = null, tessWorker = null, ocrWords = new Map(), ocrRunning = false, ocrAbort = false;
+const TESS = new URL('lib/tesseract/', location.href).href;
+async function getTessWorker(onLog) {
+  if (tessWorker) return tessWorker;
+  if (!Tess) Tess = (await import(TESS + 'tesseract.esm.min.js')).default;
+  tessWorker = await Tess.createWorker(['deu', 'eng'], 1, {
+    workerPath: TESS + 'worker.min.js', corePath: TESS + 'core', langPath: TESS + 'lang', gzip: true,
+    logger: m => onLog && onLog(m)
+  });
+  return tessWorker;
+}
+async function ocrPage(P, onLog) {
+  const base = P.page.getViewport({ scale: 1 });
+  const s = Math.min(300 / 72, 4200 / Math.max(base.width, base.height));
+  const vp = P.page.getViewport({ scale: s });
+  const c = document.createElement('canvas'); c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
+  const cx = c.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, c.width, c.height);
+  await P.page.render({ canvasContext: cx, viewport: vp }).promise;
+  const w = await getTessWorker(onLog);
+  const { data } = await w.recognize(c, {}, { blocks: true, text: false });
+  const words = []; let line = 0;
+  const pt = (x, y) => vp.convertToPdfPoint(x, y);
+  for (const b of data.blocks || []) for (const par of b.paragraphs || []) for (const ln of par.lines || []) {
+    line++;
+    const lb = ln.bbox, lh = lb.y1 - lb.y0; if (lh <= 2) continue;
+    const bl = ln.baseline && ln.baseline.has_baseline !== false && ln.baseline.x1 > ln.baseline.x0 ? ln.baseline : null;
+    for (const wd of ln.words || []) {
+      const t = (wd.text || '').trim(); if (!t || (wd.confidence < 30 && !/[\p{L}\d]{2}/u.test(t))) continue;
+      const wb = wd.bbox;
+      const basePx = bl ? bl.y0 + (bl.y1 - bl.y0) * (((wb.x0 + wb.x1) / 2 - bl.x0) / (bl.x1 - bl.x0)) : lb.y1 - lh * 0.22;
+      const fsPx = Math.max(4, (basePx - lb.y0) / 0.75);
+      const [ox, oy] = pt(wb.x0, basePx), [ex, ey] = pt(wb.x1, basePx), [vx2, vy2] = pt(wb.x0, basePx - 10);
+      const len = Math.hypot(ex - ox, ey - oy) || 1, vl = Math.hypot(vx2 - ox, vy2 - oy) || 1;
+      const [ax, ay] = pt(wb.x0, lb.y0), [bx, by] = pt(wb.x1, lb.y1);
+      words.push({ text: t, x0: Math.min(ax, bx), x1: Math.max(ax, bx), y0: Math.min(ay, by), y1: Math.max(ay, by), h: Math.abs(by - ay), line,
+        ocr: { ox, oy, ux: (ex - ox) / len, uy: (ey - oy) / len, vx: (vx2 - ox) / vl, vy: (vy2 - oy) / vl, fs: fsPx / s, w: len } });
+    }
+  }
+  return words;
+}
+async function openOcrDialog() {
+  if (!pdf || ocrRunning) return;
+  const M = $('ocrModal'); M.classList.remove('hidden');
+  $('ocrProgress').hidden = true; $('ocrStart').hidden = false; $('ocrStart').disabled = true; $('ocrCancel').textContent = 'Abbrechen';
+  $('ocrStatus').textContent = 'Seiten werden geprüft …';
+  for (const P of pages) await ensureWords(P);
+  const empty = pages.filter(P => (P.words?.length || 0) < 3 && !ocrWords.has(P.idx));
+  const cur = pages[currentPageIdx()], curHasText = (cur.words?.length || 0) >= 3 && !ocrWords.has(cur.idx);
+  $('ocrEmptyTxt').textContent = `Alle Seiten ohne Text (${empty.length} von ${pages.length})`;
+  $('ocrCurTxt').textContent = curHasText ? `Nur die aktuelle Seite (Seite ${cur.idx + 1} enthält bereits Text)` : `Nur die aktuelle Seite (Seite ${cur.idx + 1})`;
+  const rEmpty = M.querySelector('input[value=empty]'), rCur = M.querySelector('input[value=current]');
+  rEmpty.disabled = !empty.length; $('lblEmpty').classList.toggle('disabled', !empty.length);
+  rCur.disabled = curHasText; $('lblCurrent').classList.toggle('disabled', curHasText);
+  if (empty.length) rEmpty.checked = true; else if (!curHasText) rCur.checked = true;
+  const any = empty.length || !curHasText;
+  $('ocrStatus').textContent = any ? (empty.length ? '' : 'Alle anderen Seiten enthalten bereits Text.') : 'Alle Seiten enthalten bereits Text – eine Texterkennung ist nicht nötig.';
+  $('ocrStart').disabled = !any;
+  $('ocrStart').onclick = () => runOcr(M.querySelector('input[name=ocrScope]:checked').value === 'current' ? [cur] : empty);
+}
+async function runOcr(list) {
+  if (!list.length) return;
+  ocrRunning = true; ocrAbort = false;
+  $('ocrStart').hidden = true; $('ocrProgress').hidden = false; $('ocrBar').style.width = '0%';
+  for (const r of document.querySelectorAll('input[name=ocrScope]')) r.disabled = true;
+  let done = 0, found = 0, frac = 0;
+  const upd = txt => { $('ocrBar').style.width = Math.round((done + frac) / list.length * 100) + '%'; if (txt) $('ocrStatus').textContent = txt; };
+  try {
+    for (const P of list) {
+      if (ocrAbort) break;
+      frac = 0; upd(`Seite ${P.idx + 1} wird erkannt … (${done + 1} von ${list.length})`);
+      const words = await ocrPage(P, m => {
+        if (m.status === 'recognizing text') { frac = m.progress || 0; upd(); }
+        else if (/loading|initializ/.test(m.status) && !tessWorker) upd('Texterkennung wird geladen …');
+      });
+      if (words.length) { ocrWords.set(P.idx, words); P.words = words; P.wordsP = Promise.resolve(words); found++; markDirty(); }
+      done++; frac = 0; upd();
+    }
+    searchState = null; drawSelection();
+    $('ocrStatus').textContent = (ocrAbort ? 'Abgebrochen. ' : '') + (found ? `Text auf ${found} Seite${found > 1 ? 'n' : ''} erkannt. Speichern Sie das PDF, um die Textebene zu übernehmen.` : 'Auf den Seiten wurde kein Text gefunden.');
+  } catch (e) {
+    console.error(e); $('ocrStatus').textContent = 'Texterkennung fehlgeschlagen: ' + (e.message || e);
+  } finally {
+    ocrRunning = false; $('ocrCancel').textContent = 'Schließen';
+  }
+}
+$('btnOcr').onclick = openOcrDialog;
+$('ocrCancel').onclick = () => { if (ocrRunning) { ocrAbort = true; $('ocrStatus').textContent = 'Wird nach der aktuellen Seite abgebrochen …'; } else $('ocrModal').classList.add('hidden'); };
+async function writeOcr(doc) {
+  if (!ocrWords.size) return;
+  const ctx = doc.context, font = await doc.embedFont(PL.StandardFonts.Helvetica), docPages = doc.getPages();
+  const f = n => (+n).toFixed(3);
+  for (const [pi, words] of ocrWords) {
+    const page = docPages[pi]; if (!page) continue;
+    const key = page.node.newFontDictionary('FOCR', font.ref).toString();
+    let s = 'BT 3 Tr\n';
+    for (const w of words) {
+      const o = w.ocr, t = pdfSafe(w.text); if (!t.trim()) continue;
+      const nat = font.widthOfTextAtSize(t, o.fs); if (!(nat > 0)) continue;
+      const tz = Math.max(5, Math.min(500, 100 * o.w / nat));
+      s += `${key} ${f(o.fs)} Tf ${f(tz)} Tz ${f(o.ux)} ${f(o.uy)} ${f(o.vx)} ${f(o.vy)} ${f(o.ox)} ${f(o.oy)} Tm ${font.encodeText(t).toString()} Tj\n`;
+    }
+    s += 'ET\n';
+    page.node.wrapContentStreams(ctx.register(ctx.stream('q\n')), ctx.register(ctx.stream('Q\n')));
+    page.node.addContentStream(ctx.register(ctx.flateStream(s)));
+  }
+}
+
 /* ===== Speichern ===== */
 function apStream(ctx, a, rect, font) {
   const [r, g, b] = hexToRgb(a.color).map(v => v.toFixed(3));
@@ -1403,6 +1541,7 @@ async function buildPdf() {
     arr.push(popup);
   }
   if (bmSer(bookmarks) !== bmOrig) writeOutlines(doc);
+  await writeOcr(doc);
   return doc.save();
 }
 async function save(as) {
@@ -1510,7 +1649,7 @@ if (desk) {
   desk.ready();
 }
 updateToolUI();
-window.__viewer = { get annots() { return annots; }, get pages() { return pages; }, buildPdf, openBytes, setTool, get sel() { return sel; }, get scale() { return scale; }, get bookmarks() { return bookmarks; }, addBookmark, moveBookmark, startRename };
+window.__viewer = { get annots() { return annots; }, get pages() { return pages; }, buildPdf, openBytes, setTool, get sel() { return sel; }, get scale() { return scale; }, get bookmarks() { return bookmarks; }, runOcr, ocrPage, addBookmark, moveBookmark, startRename };
 </script>
 </body>
 </html>
