@@ -173,6 +173,8 @@
     <button class="btn" id="btnSave" title="Speichern (Strg+S)" disabled>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 3h11l3 3v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M7 3v6h9V3M7 21v-7h10v7"/></svg>Speichern</button>
     <button class="btn" id="btnSaveAs" title="Speichern unter (Strg+Umschalt+S)" disabled>Speichern unter …</button>
+    <button class="btn" id="btnClose" title="Dokument schließen" disabled>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6L6 18"/></svg>Schließen</button>
   </div>
   <div class="group" id="tools">
     <button class="btn active" data-tool="select" title="Auswählen und Text kopieren (V)">
@@ -378,8 +380,8 @@ let undoStack = [], redoStack = [];
 let dirty = false;
 // Zwei Farbpaletten: helle Markierfarben und kräftige Stift-/Textfarben
 const GROUPS = {
-  mark: { keys: ['favs', 'color', 'opacity'], favs: store.get('favs', ['#FFF59D', '#C5E1A5', '#B3E5FC', '#F8BBD0', '#FFE0B2', '#E1BEE7']) },
-  pen: { keys: ['favsPen', 'colorPen', 'opacityPen'], favs: store.get('favsPen', ['#000000', '#D32F2F', '#1E4FD8', '#2E7D32', '#EF6C00', '#7B1FA2']) }
+  mark: { keys: ['favs', 'color', 'opacity'], favs: store.get('favs', ['#FFF59D', '#C5E1A5', '#B3E5FC', '#F8BBD0']).slice(0, 4) },
+  pen: { keys: ['favsPen', 'colorPen', 'opacityPen'], favs: store.get('favsPen', ['#000000', '#D32F2F', '#1E4FD8', '#2E7D32']).slice(0, 4) }
 };
 for (const g of Object.values(GROUPS)) { g.color = store.get(g.keys[1], g.favs[0]); g.opacity = store.get(g.keys[2], 1); }
 let group = 'mark';
@@ -480,7 +482,7 @@ async function openBytes(bytes, name, handle, keepView) {
     await loadBookmarks();
     if (zoomMode && !keepView) fitZoom(zoomMode);
     $('empty').style.display = 'none';
-    $('btnSave').disabled = $('btnSaveAs').disabled = !canWrite;
+    $('btnSave').disabled = $('btnSaveAs').disabled = !canWrite; $('btnClose').disabled = false;
     $('btnOcr').disabled = false; ocrWords = new Map();
     dirty = false; updateTitle(); refreshAll();
     if (keepView) viewer.scrollTop = scrollRatio * viewer.scrollHeight;
@@ -1612,6 +1614,25 @@ async function save(as) {
   } catch (e) { console.error(e); toast('Speichern fehlgeschlagen: ' + (e.message || e), 5000); }
   finally { $('loading').classList.remove('show'); }
 }
+async function closeDocument() {
+  if (!pdf) return;
+  commitEditor();
+  if (!confirmDiscard()) return;
+  if (observer) observer.disconnect();
+  if (thumbObserver) thumbObserver.disconnect();
+  thumbGen++; thumbQueue = [];
+  const old = pdf; pdf = null;
+  try { await old.destroy(); } catch {}
+  origBytes = null; fileName = ''; fileHandle = null; canWrite = true;
+  pages = []; annots = []; importedRefs = new Map(); bookmarks = []; bmSel = null; bmOrig = '[]'; ocrWords = new Map();
+  sel = null; selectedId = null; undoStack = []; redoStack = []; searchState = null; dirty = false; curPageShown = -1;
+  pagesEl.innerHTML = ''; $('thumbs').innerHTML = ''; $('empty').style.display = '';
+  $('search').value = ''; $('searchInfo').textContent = ''; $('pageInfo').textContent = '';
+  $('btnSave').disabled = $('btnSaveAs').disabled = $('btnClose').disabled = $('btnOcr').disabled = true;
+  if (tool !== 'select') setTool('select');
+  updateTitle(); refreshAll(); drawBookmarks(); viewer.scrollTop = 0;
+}
+$('btnClose').onclick = closeDocument;
 $('btnSave').onclick = () => save(false);
 $('btnSaveAs').onclick = () => save(true);
 $('author').addEventListener('change', () => store.set('author', $('author').value.trim()));
