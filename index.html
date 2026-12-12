@@ -89,6 +89,15 @@
   #toast.show { opacity: .95; }
   #loading { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(255,255,255,.5); z-index: 9; font-size: 15px; }
   #loading.show { display: flex; }
+  #printArea { display: none; }
+  @media print {
+    html, body { height: auto !important; overflow: visible !important; display: block !important; background: #fff !important; }
+    body > *:not(#printArea) { display: none !important; }
+    #printArea { display: block !important; }
+    #printArea img { display: block; width: 100%; height: 100vh; object-fit: contain; page-break-after: always; break-after: page; }
+    #printArea img:last-child { page-break-after: auto; break-after: auto; }
+    #printArea .pmsg { font: 14pt sans-serif; padding: 2cm; }
+  }
 
   /* Dunkle Leisten */
   #toolbar, #sidebar, #leftbar { --panel: #2d3138; --line: #434852; --text: #e7e9ec; --muted: #a3aab4; --hover: #3b4049; --accent-soft: #37486a; background: var(--panel); color: var(--text); }
@@ -176,6 +185,7 @@
     <button class="btn" id="btnOpen" title="PDF öffnen (Strg+O)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
     <button class="btn" id="btnSave" title="Speichern (Strg+S)" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h11l3 3v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M7 3v6h9V3M7 21v-7h10v7"/></svg></button>
     <button class="btn" id="btnSaveAs" title="Speichern unter … (Strg+Umschalt+S)" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l3 3v5"/><path d="M7 3v6h9V3M7 21v-7h5"/><path d="M19.5 13.5l2 2L16 21h-2v-2z"/></svg></button>
+    <button class="btn" id="btnPrint" title="Drucken (Strg+P)" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 8V3h10v5"/><rect x="3" y="8" width="18" height="9" rx="2"/><path d="M7 14h10v7H7z"/></svg></button>
     <button class="btn" id="btnClose" title="Dokument schließen" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
   </div>
   <div class="group">
@@ -264,6 +274,7 @@
 <input type="file" id="fileInput" accept="application/pdf,.pdf" hidden>
 <div id="toast"></div>
 <div id="loading">Wird geladen …</div>
+<div id="printArea"><div class="pmsg">Bitte drucken Sie über das Druck-Symbol in der Werkzeugleiste oder mit Strg+P, damit nur das PDF gedruckt wird.</div></div>
 
 <script>
 window.__EMBEDDED_LIBS = { pdfjs: new URL('lib/pdf.min.mjs', location.href).href, worker: new URL('lib/pdf.worker.min.mjs', location.href).href, pdflib: new URL('lib/pdf-lib.esm.min.js', location.href).href };
@@ -473,7 +484,7 @@ async function openBytes(bytes, name, handle, keepView) {
     await loadBookmarks();
     if (zoomMode && !keepView) fitZoom(zoomMode);
     $('empty').style.display = 'none';
-    $('btnSave').disabled = $('btnSaveAs').disabled = !canWrite; $('btnClose').disabled = false;
+    $('btnSave').disabled = $('btnSaveAs').disabled = !canWrite; $('btnClose').disabled = $('btnPrint').disabled = false;
     $('btnOcr').disabled = false; ocrWords = new Map();
     dirty = false; updateTitle(); refreshAll();
     if (keepView) viewer.scrollTop = scrollRatio * viewer.scrollHeight;
@@ -1619,11 +1630,56 @@ async function closeDocument() {
   sel = null; selectedId = null; undoStack = []; redoStack = []; searchState = null; dirty = false; curPageShown = -1;
   pagesEl.innerHTML = ''; $('thumbs').innerHTML = ''; $('empty').style.display = '';
   $('search').value = ''; $('searchInfo').textContent = ''; $('pageInfo').textContent = '';
-  $('btnSave').disabled = $('btnSaveAs').disabled = $('btnClose').disabled = $('btnOcr').disabled = true;
+  $('btnSave').disabled = $('btnSaveAs').disabled = $('btnClose').disabled = $('btnOcr').disabled = $('btnPrint').disabled = true;
   if (tool !== 'select') setTool('select');
   updateTitle(); refreshAll(); drawBookmarks(); viewer.scrollTop = 0;
 }
 $('btnClose').onclick = closeDocument;
+
+/* ===== Drucken ===== */
+let printing = false, printUrls = [];
+const PRINT_MSG = $('printArea').innerHTML;
+function clearPrint() { printUrls.forEach(u => URL.revokeObjectURL(u)); printUrls = []; $('printArea').innerHTML = PRINT_MSG; document.getElementById('pageStyle')?.remove(); }
+async function printDoc() {
+  if (!pdf || printing) return;
+  commitEditor(); printing = true;
+  const L = $('loading'); L.textContent = 'Druck wird vorbereitet …'; L.classList.add('show');
+  let doc = null;
+  try {
+    // Dokument mit allen aktuellen Anmerkungen erzeugen und Seite für Seite als Bild aufbereiten
+    const bytes = canWrite ? await buildPdf() : origBytes;
+    doc = await pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+    clearPrint(); const area = $('printArea'); area.innerHTML = '';
+    const dpi = doc.numPages > 60 ? 150 : 200;
+    let firstSize = null;
+    for (let i = 1; i <= doc.numPages; i++) {
+      L.textContent = `Druck wird vorbereitet … Seite ${i} von ${doc.numPages}`;
+      const page = await doc.getPage(i);
+      const vp = page.getViewport({ scale: dpi / 72 });
+      if (!firstSize) { const v1 = page.getViewport({ scale: 1 }); firstSize = [v1.width, v1.height]; }
+      const c = document.createElement('canvas'); c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
+      const cx = c.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, c.width, c.height);
+      await page.render({ canvasContext: cx, viewport: vp, intent: 'print', annotationMode: pdfjsLib.AnnotationMode.ENABLE }).promise;
+      const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+      const url = URL.createObjectURL(blob); printUrls.push(url);
+      const img = new Image(); img.src = url; area.appendChild(img); await img.decode().catch(() => {});
+      page.cleanup(); c.width = c.height = 0;
+    }
+    const st = document.createElement('style'); st.id = 'pageStyle';
+    st.textContent = `@page { size: ${firstSize[0].toFixed(1)}pt ${firstSize[1].toFixed(1)}pt; margin: 0; }`;
+    document.head.appendChild(st);
+    L.classList.remove('show');
+    await new Promise(r => setTimeout(r, 50));
+    window.addEventListener('afterprint', () => setTimeout(clearPrint, 500), { once: true });
+    window.print();
+  } catch (e) {
+    console.error(e); toast('Drucken fehlgeschlagen: ' + (e.message || e), 5000);
+  } finally {
+    L.classList.remove('show'); L.textContent = 'Wird geladen …'; printing = false;
+    if (doc) { try { await doc.destroy(); } catch {} }
+  }
+}
+$('btnPrint').onclick = printDoc;
 $('btnSave').onclick = () => save(false);
 $('btnSaveAs').onclick = () => save(true);
 $('author').addEventListener('change', () => store.set('author', $('author').value.trim()));
@@ -1632,6 +1688,7 @@ $('author').addEventListener('change', () => store.set('author', $('author').val
 document.addEventListener('keydown', e => {
   const mod = e.ctrlKey || e.metaKey, inField = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
   if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(e.shiftKey); return; }
+  if (mod && e.key.toLowerCase() === 'p') { e.preventDefault(); printDoc(); return; }
   if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); if (confirmDiscard()) pickFile(); return; }
   if (mod && e.key.toLowerCase() === 'f') { e.preventDefault(); $('search').focus(); $('search').select(); return; }
   if (mod && e.key.toLowerCase() === 'b' && !inField) { e.preventDefault(); addBookmark(); return; }
@@ -1694,7 +1751,7 @@ if (desk) {
   desk.ready();
 }
 updateToolUI();
-window.__viewer = { get annots() { return annots; }, get pages() { return pages; }, buildPdf, openBytes, setTool, get sel() { return sel; }, get scale() { return scale; }, get bookmarks() { return bookmarks; }, runOcr, ocrPage, addBookmark, moveBookmark, startRename };
+window.__viewer = { get annots() { return annots; }, get pages() { return pages; }, buildPdf, openBytes, setTool, get sel() { return sel; }, get scale() { return scale; }, get bookmarks() { return bookmarks; }, printDoc, runOcr, ocrPage, addBookmark, moveBookmark, startRename };
 </script>
 </body>
 </html>
