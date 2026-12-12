@@ -136,6 +136,12 @@
   .ft { position: absolute; font-family: Helvetica, Arial, "Liberation Sans", sans-serif; white-space: pre; line-height: 1.2; overflow: visible; }
   .ft-editor { position: absolute; z-index: 5; font-family: Helvetica, Arial, "Liberation Sans", sans-serif; line-height: 1.2; border: 1px dashed var(--accent); background: rgba(255,255,255,.8); resize: none; overflow: hidden; outline: none; margin: 0; white-space: pre-wrap; word-break: break-word; box-sizing: border-box; }
   .ft-handle { position: absolute; width: 9px; height: 9px; background: var(--accent); border: 1px solid #fff; border-radius: 2px; }
+  .resizer { flex: none; width: 6px; margin: 0 -3px; position: relative; z-index: 4; cursor: col-resize; }
+  .resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 2px; width: 2px; background: transparent; transition: background .15s; }
+  .resizer:hover::after, body.resizing .resizer.active::after { background: #6d97e8; }
+  .resizer.hidden { display: none; }
+  body.resizing, body.resizing * { cursor: col-resize !important; user-select: none !important; }
+  body.resizing #viewer { pointer-events: none; }
   .modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 20; }
   .modal.hidden { display: none; }
   .mbox { width: 440px; max-width: 92vw; background: #2d3138; color: #e7e9ec; border: 1px solid #434852; border-radius: 12px; padding: 18px 20px; box-shadow: 0 10px 40px rgba(0,0,0,.4); }
@@ -235,6 +241,7 @@
       <div id="bmTree" tabindex="0"></div>
     </div>
   </aside>
+  <div class="resizer" id="rzLeft" title="Ziehen: Breite ändern · Doppelklick: Standardbreite"></div>
   <div id="viewer" class="tool-select">
     <div id="pages"></div>
     <div id="empty"><div class="card">
@@ -243,6 +250,7 @@
       <button class="btn" id="btnOpen2">PDF öffnen</button>
     </div></div>
   </div>
+  <div class="resizer" id="rzRight" title="Ziehen: Breite ändern · Doppelklick: Standardbreite"></div>
   <aside id="sidebar">
     <header>Anmerkungen <span class="count" id="annCount"></span></header>
     <div id="annList"><div class="hint">Noch keine Anmerkungen.</div></div>
@@ -572,14 +580,17 @@ async function buildPages() {
 }
 /* ===== Miniaturansichten ===== */
 let thumbObserver, thumbQueue = [], thumbBusy = false, thumbGen = 0, curPageShown = -1;
+let thumbW = 130;
+const thumbWidth = () => Math.round(Math.max(90, Math.min(440, $('leftbar').getBoundingClientRect().width - 80)) / 10) * 10;
 function buildThumbs() {
+  thumbW = thumbWidth(); for (const P of pages) { P.thumbDone = false; P.thumbW = thumbW; }
   const T = $('thumbs'); T.innerHTML = ''; thumbQueue = []; thumbGen++; curPageShown = -1;
   if (thumbObserver) thumbObserver.disconnect();
   thumbObserver = new IntersectionObserver(es => {
     for (const en of es) if (en.isIntersecting) { const P = pages[+en.target.dataset.p]; if (P && !P.thumbDone) { P.thumbDone = true; thumbQueue.push(P); pumpThumbs(); } }
   }, { root: T, rootMargin: '400px 0px' });
   for (const P of pages) {
-    const base = P.page.getViewport({ scale: 1 }), w = 130, h = Math.round(130 * base.height / base.width);
+    const base = P.page.getViewport({ scale: 1 }), w = thumbW, h = Math.round(thumbW * base.height / base.width);
     const d = document.createElement('div'); d.className = 'thumb'; d.dataset.p = P.idx;
     d.innerHTML = `<div class="tc" style="width:${w}px;height:${h}px"></div><div>${P.idx + 1}</div>`;
     d.onclick = () => scrollToPage(P.idx);
@@ -593,7 +604,7 @@ async function pumpThumbs() {
     const P = thumbQueue.shift();
     try {
       const base = P.page.getViewport({ scale: 1 }), dpr = window.devicePixelRatio || 1;
-      const vp = P.page.getViewport({ scale: 130 / base.width * dpr });
+      const vp = P.page.getViewport({ scale: P.thumbW / base.width * dpr });
       const c = document.createElement('canvas'); c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
       await P.page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
       if (gen === thumbGen) P.thumbEl?.querySelector('.tc').appendChild(c);
@@ -603,11 +614,33 @@ async function pumpThumbs() {
   if (thumbQueue.length) pumpThumbs();
 }
 function scrollToPage(i) { const P = pages[i]; if (P) viewer.scrollTop = P.el.offsetTop - 14; }
+const BARS = { leftbar: { min: 160, max: 560, def: 230, key: 'leftWidth', rz: 'rzLeft', dir: 1 }, sidebar: { min: 220, max: 640, def: 310, key: 'rightWidth', rz: 'rzRight', dir: -1 } };
+function syncResizers() { for (const [id, b] of Object.entries(BARS)) $(b.rz).classList.toggle('hidden', $(id).classList.contains('hidden')); }
 function toggleBar(id) {
   const el = $(id); el.classList.toggle('hidden'); store.set(id + 'Hidden', el.classList.contains('hidden'));
-  if (zoomMode && pages.length) fitZoom(zoomMode);
+  syncResizers(); afterBarResize(id);
 }
-for (const id of ['leftbar', 'sidebar']) if (store.get(id + 'Hidden', false)) $(id).classList.add('hidden');
+function setBarWidth(id, w) { const b = BARS[id]; w = Math.round(Math.max(b.min, Math.min(b.max, w))); $(id).style.width = w + 'px'; store.set(b.key, w); }
+function afterBarResize(id) {
+  if (zoomMode && pages.length) fitZoom(zoomMode);
+  if (id === 'leftbar' && pages.length && !$('leftbar').classList.contains('hidden') && thumbWidth() !== thumbW) buildThumbs();
+}
+for (const [id, b] of Object.entries(BARS)) {
+  if (store.get(id + 'Hidden', false)) $(id).classList.add('hidden');
+  setBarWidth(id, store.get(b.key, b.def));
+  const rz = $(b.rz);
+  rz.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return; e.preventDefault(); rz.setPointerCapture(e.pointerId);
+    const startX = e.clientX, startW = $(id).getBoundingClientRect().width;
+    document.body.classList.add('resizing'); rz.classList.add('active');
+    const mv = ev => setBarWidth(id, startW + b.dir * (ev.clientX - startX));
+    const up = () => { rz.removeEventListener('pointermove', mv); rz.removeEventListener('pointerup', up); rz.removeEventListener('pointercancel', up);
+      document.body.classList.remove('resizing'); rz.classList.remove('active'); afterBarResize(id); };
+    rz.addEventListener('pointermove', mv); rz.addEventListener('pointerup', up); rz.addEventListener('pointercancel', up);
+  });
+  rz.addEventListener('dblclick', () => { setBarWidth(id, b.def); afterBarResize(id); });
+}
+syncResizers();
 $('btnLeftbar').onclick = () => toggleBar('leftbar');
 function showPane(id) {
   for (const b of document.querySelectorAll('.ltab')) b.classList.toggle('active', b.dataset.pane === id);
