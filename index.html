@@ -127,7 +127,8 @@
     <button class="btn" id="btnZoomOut" title="Verkleinern (Strg+−)">−</button>
     <span id="zoomVal">125 %</span>
     <button class="btn" id="btnZoomIn" title="Vergrößern (Strg++)">+</button>
-    <button class="btn" id="btnFit" title="Seitenbreite">Breite</button>
+    <button class="btn" id="btnFit" title="An Seitenbreite anpassen">Breite</button>
+    <button class="btn" id="btnFitH" title="Ganze Seite in voller Höhe anzeigen">Höhe</button>
     <span id="pageInfo"></span>
   </div>
   <div class="group">
@@ -306,6 +307,7 @@ async function openBytes(bytes, name, handle, keepView) {
     if (pdf) { try { await pdf.destroy(); } catch {} }
     pdf = await pdfjsLib.getDocument({ data: displayBytes.slice(0) }).promise;
     await buildPages();
+    if (zoomMode && !keepView) fitZoom(zoomMode);
     $('empty').style.display = 'none';
     $('btnSave').disabled = $('btnSaveAs').disabled = !canWrite;
     dirty = false; updateTitle(); refreshAll();
@@ -409,7 +411,10 @@ async function renderPage(P) {
   drawPage(P);
   ensureWords(P).then(() => drawSelection());
 }
-function setZoom(s) {
+let zoomMode = store.get('zoomMode', null);   // 'width' | 'height' | null (frei)
+function setZoom(s, mode) {
+  zoomMode = mode || null; store.set('zoomMode', zoomMode);
+  $('btnFit').classList.toggle('active', zoomMode === 'width'); $('btnFitH').classList.toggle('active', zoomMode === 'height');
   s = Math.max(0.3, Math.min(5, s));
   const centerRatio = (viewer.scrollTop + viewer.clientHeight / 2) / Math.max(1, viewer.scrollHeight);
   scale = s; store.set('scale', s); $('zoomVal').textContent = Math.round(s * 100) + ' %';
@@ -421,7 +426,23 @@ function setZoom(s) {
 $('zoomVal').textContent = Math.round(scale * 100) + ' %';
 $('btnZoomIn').onclick = () => setZoom(scale * 1.2);
 $('btnZoomOut').onclick = () => setZoom(scale / 1.2);
-$('btnFit').onclick = () => { if (pages[0]) setZoom(scale * (viewer.clientWidth - 48) / pages[0].vp.width); };
+function currentPageIdx() {
+  const mid = viewer.scrollTop + viewer.clientHeight / 3; let cur = 0;
+  for (const P of pages) { if (P.el.offsetTop <= mid) cur = P.idx; else break; }
+  return cur;
+}
+function fitZoom(mode) {
+  const P = pages[currentPageIdx()]; if (!P) return;
+  const base = P.page.getViewport({ scale: 1 });
+  const s = mode === 'height' ? (viewer.clientHeight - 28) / base.height : (viewer.clientWidth - 48) / base.width;
+  setZoom(s, mode);
+  if (mode === 'height') viewer.scrollTop = P.el.offsetTop - 14;   // aktuelle Seite ganz ins Bild
+}
+$('btnFit').onclick = () => fitZoom('width');
+$('btnFitH').onclick = () => fitZoom('height');
+$('btnFit').classList.toggle('active', zoomMode === 'width'); $('btnFitH').classList.toggle('active', zoomMode === 'height');
+let resizeTimer;
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (zoomMode && pages.length) fitZoom(zoomMode); }, 150); });
 viewer.addEventListener('scroll', () => updatePageInfo(), { passive: true });
 function updatePageInfo() {
   if (!pages.length) { $('pageInfo').textContent = ''; return; }
