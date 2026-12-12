@@ -90,6 +90,19 @@
   #loading { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(255,255,255,.5); z-index: 9; font-size: 15px; }
   #loading.show { display: flex; }
   #printArea { display: none; }
+  /* Tableiste */
+  #tabbar { display: flex; align-items: flex-end; gap: 2px; padding: 4px 8px 0; background: #23272d; border-bottom: 1px solid #434852; overflow-x: auto; scrollbar-width: thin; }
+  #tabbar.hidden { display: none; }
+  .tab { display: flex; align-items: center; gap: 6px; max-width: 240px; min-width: 110px; height: 30px; padding: 0 6px 0 12px; border-radius: 7px 7px 0 0; background: #2a2e35; color: #a3aab4; font-size: 13px; cursor: pointer; border: 1px solid #383d46; border-bottom: 0; flex: 0 1 auto; }
+  .tab:hover { background: #31363e; color: #e7e9ec; }
+  .tab.active { background: #2d3138; color: #fff; border-color: #4a5060; box-shadow: inset 0 2px 0 #6d97e8; }
+  .tab .tname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tab .tdirty { color: #f2c94c; }
+  .tab .tclose { width: 20px; height: 20px; border: 0; border-radius: 4px; background: none; color: inherit; cursor: pointer; display: flex; align-items: center; justify-content: center; opacity: .7; padding: 0; }
+  .tab .tclose:hover { background: #4a5060; opacity: 1; }
+  .tabadd { height: 28px; width: 30px; margin-bottom: 1px; border: 0; border-radius: 6px; background: none; color: #a3aab4; font-size: 20px; cursor: pointer; }
+  .tabadd:hover { background: #31363e; color: #fff; }
+  #fileName { display: none !important; }
   @media print {
     html, body { height: auto !important; overflow: visible !important; display: block !important; background: #fff !important; }
     body > *:not(#printArea) { display: none !important; }
@@ -231,6 +244,7 @@
   <span id="fileName"></span>
 </div>
 
+<div id="tabbar" class="hidden"></div>
 <div id="main">
   <aside id="leftbar">
     <div class="ltabs"><button class="ltab active" data-pane="thumbs">Seiten</button><button class="ltab" data-pane="bmPane">Lesezeichen</button></div>
@@ -271,7 +285,7 @@
   <div id="ocrStatus"></div>
   <div class="mrow"><button class="btn" id="ocrCancel">Abbrechen</button><button class="btn primary" id="ocrStart">Starten</button></div>
 </div></div>
-<input type="file" id="fileInput" accept="application/pdf,.pdf" hidden>
+<input type="file" id="fileInput" accept="application/pdf,.pdf" multiple hidden>
 <div id="toast"></div>
 <div id="loading">Wird geladen …</div>
 <div id="printArea"><div class="pmsg">Bitte drucken Sie über das Druck-Symbol in der Werkzeugleiste oder mit Strg+P, damit nur das PDF gedruckt wird.</div></div>
@@ -445,25 +459,40 @@ async function pickFile() {
   if (desk) { const f = await desk.openDialog(); if (f) await openBytes(f.bytes, f.name, { path: f.path }); return; }
   if (window.showOpenFilePicker) {
     try {
-      const [h] = await window.showOpenFilePicker({ types: [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }] });
-      const f = await h.getFile(); return openFile(f, h);
+      const hs = await window.showOpenFilePicker({ multiple: true, types: [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }] });
+      for (const h of hs) await openFile(await h.getFile(), h);
+      return;
     } catch (e) { if (e.name === 'AbortError') return; }
   }
   $('fileInput').click();
 }
-$('fileInput').onchange = e => { const f = e.target.files[0]; if (f) openFile(f, null); e.target.value = ''; };
-$('btnOpen').onclick = $('btnOpen2').onclick = () => confirmDiscard() && pickFile();
+$('fileInput').onchange = async e => { const fs = [...e.target.files]; e.target.value = ''; for (const f of fs) await openFile(f, null); };
+$('btnOpen').onclick = $('btnOpen2').onclick = () => pickFile();
 
 function confirmDiscard() { return !dirty || confirm('Ungespeicherte Änderungen verwerfen?'); }
 
 async function openFile(file, handle) {
   if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') { toast('Bitte eine PDF-Datei wählen.'); return; }
+  // Bereits geöffnet? Dann nur den Tab anzeigen
+  if (handle) for (const t of tabs) {
+    const h = t === activeTab ? fileHandle : t.st?.fileHandle;
+    try {
+      if (h && (h.isSameEntry ? await h.isSameEntry(handle) : (h.path && h.path === handle.path))) { activateTab(t); toast(`„${file.name}“ ist bereits geöffnet.`); return; }
+    } catch {}
+  }
   await openBytes(new Uint8Array(await file.arrayBuffer()), file.name, handle);
 }
 
 async function openBytes(bytes, name, handle, keepView) {
+  if (ocrRunning || printing) { toast('Bitte warten, bis die laufende Aktion beendet ist.'); return; }
   $('loading').classList.add('show');
   const scrollRatio = keepView ? viewer.scrollTop / Math.max(1, viewer.scrollHeight) : 0;
+  let createdTab = null;
+  if (!keepView) {
+    // Neues Dokument: in einem neuen Tab öffnen (ein leerer aktiver Tab wird wiederverwendet)
+    if (!activeTab || pdf) { stashActive(); createdTab = { id: uid(), st: null }; tabs.splice(activeTab ? tabs.indexOf(activeTab) + 1 : tabs.length, 0, createdTab); activeTab = createdTab; }
+    applyState(blankState()); pagesEl.innerHTML = ''; $('thumbs').innerHTML = '';
+  }
   try {
     origBytes = bytes; fileName = name; fileHandle = handle;
     annots = []; importedRefs = new Map(); sel = null; selectedId = null; undoStack = []; redoStack = []; searchState = null;
@@ -488,9 +517,106 @@ async function openBytes(bytes, name, handle, keepView) {
     $('btnOcr').disabled = false; ocrWords = new Map();
     dirty = false; updateTitle(); refreshAll();
     if (keepView) viewer.scrollTop = scrollRatio * viewer.scrollHeight;
+    drawTabs();
   } catch (e) {
     console.error(e); toast('Die Datei konnte nicht geöffnet werden: ' + (e.message || e), 5000);
+    if (createdTab && !pdf) {   // fehlgeschlagenen Tab wieder entfernen
+      const i = tabs.indexOf(createdTab); tabs.splice(i, 1); activeTab = null;
+      if (tabs.length) activateTab(tabs[Math.max(0, i - 1)]); else showEmptyUI();
+    }
   } finally { $('loading').classList.remove('show'); }
+}
+
+/* ===== Tabs: mehrere Dokumente ===== */
+let tabs = [], activeTab = null;
+function blankState() {
+  return { pdf: null, origBytes: null, fileName: '', fileHandle: null, canWrite: true, pages: [], annots: [], importedRefs: new Map(), sel: null, selectedId: null,
+    undoStack: [], redoStack: [], dirty: false, searchState: null, bookmarks: [], bmSel: null, bmOrig: '[]', ocrWords: new Map(), curPageShown: -1, thumbW,
+    scrollTop: 0, scrollLeft: 0, searchText: '' };
+}
+function captureState() {
+  return { pdf, origBytes, fileName, fileHandle, canWrite, pages, annots, importedRefs, sel, selectedId, undoStack, redoStack, dirty, searchState,
+    bookmarks, bmSel, bmOrig, ocrWords, curPageShown, thumbW, scrollTop: viewer.scrollTop, scrollLeft: viewer.scrollLeft, searchText: $('search').value };
+}
+function applyState(st) {
+  ({ pdf, origBytes, fileName, fileHandle, canWrite, pages, annots, importedRefs, sel, selectedId, undoStack, redoStack, dirty, searchState,
+    bookmarks, bmSel, bmOrig, ocrWords, curPageShown, thumbW } = st);
+  $('search').value = st.searchText || '';
+  $('searchInfo').textContent = searchState && searchState.cur >= 0 ? `${searchState.cur + 1}/${searchState.matches.length}` : '';
+}
+function stashActive() {
+  if (!activeTab) return;
+  commitEditor(); drag = null;
+  if (observer) observer.disconnect();
+  if (thumbObserver) thumbObserver.disconnect();
+  thumbGen++; thumbQueue = [];
+  for (const P of pages) if (!P.thumbEl?.querySelector('canvas')) P.thumbDone = false;
+  activeTab.st = captureState();
+  const pf = document.createDocumentFragment(); while (pagesEl.firstChild) pf.appendChild(pagesEl.firstChild);
+  const tf = document.createDocumentFragment(); while ($('thumbs').firstChild) tf.appendChild($('thumbs').firstChild);
+  activeTab.pagesFrag = pf; activeTab.thumbsFrag = tf;
+}
+function makePageObserver() {
+  if (observer) observer.disconnect();
+  observer = new IntersectionObserver(entries => {
+    for (const en of entries) { const P = pages[+en.target.dataset.p]; if (!P) continue; P.visible = en.isIntersecting; if (P.visible) renderPage(P); }
+    updatePageInfo();
+  }, { root: viewer, rootMargin: '800px 0px' });
+}
+function activateTab(tab) {
+  if (tab === activeTab) return;
+  if (ocrRunning || printing) { toast('Bitte warten, bis die laufende Aktion beendet ist.'); return; }
+  stashActive();
+  activeTab = tab; applyState(tab.st);
+  pagesEl.innerHTML = ''; $('thumbs').innerHTML = '';
+  if (tab.pagesFrag) pagesEl.appendChild(tab.pagesFrag);
+  if (tab.thumbsFrag) $('thumbs').appendChild(tab.thumbsFrag);
+  tab.pagesFrag = tab.thumbsFrag = null;
+  // Zoomstufe kann sich inzwischen geändert haben
+  for (const P of pages) if (P.vp && Math.abs(P.vp.scale - scale) > 1e-6) { sizePage(P); P.rendered = null; }
+  makePageObserver(); for (const P of pages) { P.visible = false; observer.observe(P.el); }
+  if (thumbW !== thumbWidth() && !$('leftbar').classList.contains('hidden')) buildThumbs();
+  else {
+    thumbObserver = new IntersectionObserver(es => {
+      for (const en of es) if (en.isIntersecting) { const P = pages[+en.target.dataset.p]; if (P && !P.thumbDone) { P.thumbDone = true; thumbQueue.push(P); pumpThumbs(); } }
+    }, { root: $('thumbs'), rootMargin: '400px 0px' });
+    for (const P of pages) if (P.thumbEl) thumbObserver.observe(P.thumbEl);
+  }
+  $('empty').style.display = pdf ? 'none' : '';
+  $('btnSave').disabled = $('btnSaveAs').disabled = !pdf || !canWrite;
+  $('btnClose').disabled = $('btnPrint').disabled = $('btnOcr').disabled = !pdf;
+  viewer.scrollTop = tab.st.scrollTop; viewer.scrollLeft = tab.st.scrollLeft;
+  updateTitle(); refreshAll(); drawBookmarks(); updatePageInfo(); drawTabs();
+}
+function showEmptyUI() {
+  applyState(blankState()); pagesEl.innerHTML = ''; $('thumbs').innerHTML = ''; $('empty').style.display = '';
+  $('pageInfo').textContent = '';
+  $('btnSave').disabled = $('btnSaveAs').disabled = $('btnClose').disabled = $('btnOcr').disabled = $('btnPrint').disabled = true;
+  if (tool !== 'select') setTool('select');
+  updateTitle(); refreshAll(); drawBookmarks(); viewer.scrollTop = 0; drawTabs();
+}
+const anyDirty = () => dirty || tabs.some(t => t !== activeTab && t.st?.dirty);
+function drawTabs() {
+  const bar = $('tabbar'); bar.classList.toggle('hidden', !tabs.length); bar.innerHTML = '';
+  for (const t of tabs) {
+    const isA = t === activeTab, name = isA ? fileName : t.st?.fileName || '', d = isA ? dirty : t.st?.dirty;
+    const el = document.createElement('div'); el.className = 'tab' + (isA ? ' active' : ''); el.title = name + (d ? ' – ungespeicherte Änderungen' : '');
+    el.innerHTML = `${d ? '<span class="tdirty">●</span>' : ''}<span class="tname"></span><button class="tclose" title="Schließen"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>`;
+    el.querySelector('.tname').textContent = name || 'Wird geladen …';
+    el.onclick = () => activateTab(t);
+    el.onauxclick = e => { if (e.button === 1) { e.preventDefault(); closeTab(t); } };
+    el.querySelector('.tclose').onclick = e => { e.stopPropagation(); closeTab(t); };
+    bar.appendChild(el);
+    if (isA) requestAnimationFrame(() => el.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+  }
+  if (tabs.length) {
+    const add = document.createElement('button'); add.className = 'tabadd'; add.title = 'Weiteres PDF öffnen (Strg+O)'; add.textContent = '+';
+    add.onclick = () => pickFile(); bar.appendChild(add);
+  }
+}
+async function closeTab(t) {
+  if (t !== activeTab) { activateTab(t); if (t !== activeTab) return; }
+  await closeDocument();
 }
 
 function numArr(arr) { return arr ? arr.asArray().map(o => o instanceof PDFNumber ? o.asNumber() : 0) : null; }
@@ -565,11 +691,7 @@ function importAnnotations(doc) {
 let observer;
 async function buildPages() {
   pagesEl.innerHTML = ''; pages = [];
-  if (observer) observer.disconnect();
-  observer = new IntersectionObserver(entries => {
-    for (const en of entries) { const P = pages[+en.target.dataset.p]; P.visible = en.isIntersecting; if (P.visible) renderPage(P); }
-    updatePageInfo();
-  }, { root: viewer, rootMargin: '800px 0px' });
+  makePageObserver();
   for (let i = 0; i < pdf.numPages; i++) {
     const page = await pdf.getPage(i + 1);
     const el = document.createElement('div'); el.className = 'page'; el.dataset.p = i;
@@ -1119,9 +1241,10 @@ function changed(list = true) { markDirty(); for (const P of pages) drawPage(P);
 function updateTitle() {
   $('fileName').textContent = fileName ? (dirty ? '● ' : '') + fileName : ''; $('fileName').title = fileName + (dirty ? ' (ungespeicherte Änderungen)' : '');
   document.title = fileName ? (dirty ? '● ' : '') + fileName + ' – PDF-Viewer' : 'PDF-Viewer';
-  desk?.setDirty(dirty);
+  desk?.setDirty(anyDirty());
+  drawTabs();
 }
-if (!desk) window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+if (!desk) window.addEventListener('beforeunload', e => { if (anyDirty()) { e.preventDefault(); e.returnValue = ''; } });
 
 /* ===== Werkzeuge ===== */
 function setTool(t) {
@@ -1617,22 +1740,18 @@ async function save(as) {
   finally { $('loading').classList.remove('show'); }
 }
 async function closeDocument() {
-  if (!pdf) return;
+  if (!pdf || ocrRunning || printing) return;
   commitEditor();
-  if (!confirmDiscard()) return;
+  if (dirty && !confirm(`„${fileName}“ enthält ungespeicherte Änderungen. Trotzdem schließen?`)) return;
   if (observer) observer.disconnect();
   if (thumbObserver) thumbObserver.disconnect();
   thumbGen++; thumbQueue = [];
   const old = pdf; pdf = null;
   try { await old.destroy(); } catch {}
-  origBytes = null; fileName = ''; fileHandle = null; canWrite = true;
-  pages = []; annots = []; importedRefs = new Map(); bookmarks = []; bmSel = null; bmOrig = '[]'; ocrWords = new Map();
-  sel = null; selectedId = null; undoStack = []; redoStack = []; searchState = null; dirty = false; curPageShown = -1;
-  pagesEl.innerHTML = ''; $('thumbs').innerHTML = ''; $('empty').style.display = '';
-  $('search').value = ''; $('searchInfo').textContent = ''; $('pageInfo').textContent = '';
-  $('btnSave').disabled = $('btnSaveAs').disabled = $('btnClose').disabled = $('btnOcr').disabled = $('btnPrint').disabled = true;
-  if (tool !== 'select') setTool('select');
-  updateTitle(); refreshAll(); drawBookmarks(); viewer.scrollTop = 0;
+  const i = tabs.indexOf(activeTab); if (i >= 0) tabs.splice(i, 1);
+  activeTab = null; pagesEl.innerHTML = ''; $('thumbs').innerHTML = '';
+  if (tabs.length) activateTab(tabs[Math.min(Math.max(0, i), tabs.length - 1)]);
+  else showEmptyUI();
 }
 $('btnClose').onclick = closeDocument;
 
@@ -1689,7 +1808,7 @@ document.addEventListener('keydown', e => {
   const mod = e.ctrlKey || e.metaKey, inField = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
   if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(e.shiftKey); return; }
   if (mod && e.key.toLowerCase() === 'p') { e.preventDefault(); printDoc(); return; }
-  if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); if (confirmDiscard()) pickFile(); return; }
+  if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); pickFile(); return; }
   if (mod && e.key.toLowerCase() === 'f') { e.preventDefault(); $('search').focus(); $('search').select(); return; }
   if (mod && e.key.toLowerCase() === 'b' && !inField) { e.preventDefault(); addBookmark(); return; }
   if (mod && (e.key === '+' || e.key === '=')) { e.preventDefault(); setZoom(scale * 1.2); return; }
@@ -1721,27 +1840,33 @@ window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', async e => {
   if (!e.dataTransfer?.types?.includes('Files')) return;
   e.preventDefault(); dragDepth = 0; document.body.classList.remove('dragging');
-  const item = [...(e.dataTransfer.items || [])].find(i => i.kind === 'file');
-  if (!item || !confirmDiscard()) return;
-  let handle = null;
-  if (desk) { const f = item.getAsFile(); const path = f && desk.pathFor(f); if (f) openFile(f, path ? { path, name: f.name } : null); return; }
-  try { if (item.getAsFileSystemHandle) { const h = await item.getAsFileSystemHandle(); if (h?.kind === 'file') handle = h; } } catch {}
-  const f = handle ? await handle.getFile() : item.getAsFile(); if (f) openFile(f, handle);
+  const items = [...(e.dataTransfer.items || [])].filter(i => i.kind === 'file');
+  if (!items.length) return;
+  // Alles synchron abholen, bevor das Ereignis verfällt
+  const files = items.map(i => i.getAsFile());
+  const hps = items.map(i => (!desk && i.getAsFileSystemHandle) ? i.getAsFileSystemHandle().catch(() => null) : Promise.resolve(null));
+  for (let k = 0; k < items.length; k++) {
+    const f = files[k]; if (!f || !/\.pdf$/i.test(f.name)) continue;
+    if (desk) { const path = desk.pathFor(f); await openFile(f, path ? { path, name: f.name } : null); continue; }
+    const h = await hps[k];
+    await openFile(h?.kind === 'file' ? await h.getFile() : f, h?.kind === 'file' ? h : null);
+  }
 });
 $('btnSidebar').onclick = () => toggleBar('sidebar');
 drawList(); drawBookmarks();
 // Als installierte Web-App: per Doppelklick geöffnete PDFs übernehmen
 if ('launchQueue' in window) {
   window.launchQueue.setConsumer(async params => {
-    const h = params.files && params.files[0]; if (!h) return;
-    try { const f = await h.getFile(); await openFile(f, h); } catch (e) { toast('Datei konnte nicht geöffnet werden: ' + (e.message || e), 5000); }
+    for (const h of params.files || []) {
+      try { const f = await h.getFile(); await openFile(f, h); } catch (e) { toast('Datei konnte nicht geöffnet werden: ' + (e.message || e), 5000); }
+    }
   });
 }
 if (desk) {
   desk.onOpenFile(f => openBytes(f.bytes, f.name, { path: f.path }));
   desk.onMenu(cmd => {
     const inField = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
-    if (cmd === 'open') { if (confirmDiscard()) pickFile(); }
+    if (cmd === 'open') pickFile();
     else if (cmd === 'save') save(false); else if (cmd === 'save-as') save(true);
     else if (cmd === 'zoom-in') setZoom(scale * 1.2); else if (cmd === 'zoom-out') setZoom(scale / 1.2);
     else if (cmd === 'fit') $('btnFit').click();
@@ -1751,7 +1876,7 @@ if (desk) {
   desk.ready();
 }
 updateToolUI();
-window.__viewer = { get annots() { return annots; }, get pages() { return pages; }, buildPdf, openBytes, setTool, get sel() { return sel; }, get scale() { return scale; }, get bookmarks() { return bookmarks; }, printDoc, runOcr, ocrPage, addBookmark, moveBookmark, startRename };
+window.__viewer = { get annots() { return annots; }, get pages() { return pages; }, buildPdf, openBytes, setTool, get sel() { return sel; }, get scale() { return scale; }, get bookmarks() { return bookmarks; }, get tabs() { return tabs; }, activateTab, closeTab, get fileName() { return fileName; }, printDoc, runOcr, ocrPage, addBookmark, moveBookmark, startRename };
 </script>
 </body>
 </html>
