@@ -127,6 +127,11 @@
   .tab .tdirty { color: #f2c94c; }
   .tab .tclose { width: 20px; height: 20px; border: 0; border-radius: 4px; background: none; color: inherit; cursor: pointer; display: flex; align-items: center; justify-content: center; opacity: .7; padding: 0; }
   .tab .tclose:hover { background: #4a5060; opacity: 1; }
+  .tab.dragging { opacity: .45; }
+  .tab.drop-before { box-shadow: inset 3px 0 0 #6d97e8; }
+  .tab.drop-after { box-shadow: inset -3px 0 0 #6d97e8; }
+  body.tabdrop #tabbar { background: #2b3a55; }
+  body.tabdrop #viewer { outline: 3px dashed #6d97e8; outline-offset: -8px; }
   .tabadd { height: 28px; width: 30px; margin-bottom: 1px; border: 0; border-radius: 6px; background: none; color: #a3aab4; font-size: 20px; cursor: pointer; }
   .tabadd:hover { background: #31363e; color: #fff; }
   #fileName { display: none !important; }
@@ -276,6 +281,7 @@
 <div id="tabbar" class="hidden"></div>
 <div id="menuRecent" class="dmenu hidden"></div>
 <div id="menuRead" class="dmenu hidden"></div>
+<div id="menuTab" class="dmenu hidden"></div>
 <div id="main">
   <aside id="leftbar">
     <div class="ltabs"><button class="ltab active" data-pane="thumbs">Seiten</button><button class="ltab" data-pane="bmPane">Lesezeichen</button></div>
@@ -652,6 +658,7 @@ function openMenu(id, btn, fill) {
 }
 function closeMenus() { document.querySelectorAll('.dmenu').forEach(m => m.classList.add('hidden')); }
 document.addEventListener('pointerdown', e => { if (!e.target.closest('.dmenu') && !e.target.closest('#btnRecent, #btnRead')) closeMenus(); }, true);
+window.addEventListener('blur', () => closeMenus());
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenus(); });
 $('btnRecent').onclick = () => openMenu('menuRecent', $('btnRecent'), showRecentMenu);
 
@@ -760,6 +767,20 @@ function drawTabs() {
     el.querySelector('.tname').textContent = name || 'Wird geladen …';
     el.onclick = () => activateTab(t);
     el.onauxclick = e => { if (e.button === 1) { e.preventDefault(); closeTab(t); } };
+    el.oncontextmenu = e => { e.preventDefault(); showTabMenu(t, e.clientX, e.clientY); };
+    el.draggable = true; el.dataset.tab = t.id;
+    el.ondragstart = e => {
+      e.dataTransfer.setData(TAB_MIME, JSON.stringify({ win: winId, tab: t.id })); e.dataTransfer.setData('text/plain', name);
+      e.dataTransfer.effectAllowed = 'move'; el.classList.add('dragging');
+    };
+    el.ondragend = e => {
+      el.classList.remove('dragging'); document.body.classList.remove('tabdrop');
+      if (e.dataTransfer.dropEffect !== 'none' || !tabs.includes(t)) return;
+      // Außerhalb jedes Fensters losgelassen → eigenes Fenster
+      const has = e.screenX || e.screenY;
+      const out = !has || e.screenX < window.screenX || e.screenX > window.screenX + window.outerWidth || e.screenY < window.screenY || e.screenY > window.screenY + window.outerHeight;
+      if (out) moveToNewWindow(t, has ? e.screenX : null, has ? e.screenY : null);
+    };
     el.querySelector('.tclose').onclick = e => { e.stopPropagation(); closeTab(t); };
     bar.appendChild(el);
     if (isA) requestAnimationFrame(() => el.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
@@ -769,6 +790,116 @@ function drawTabs() {
     add.onclick = () => pickFile(); bar.appendChild(add);
   }
 }
+/* ===== Tabs zwischen Fenstern verschieben ===== */
+const TAB_MIME = 'application/x-pdfviewer-tab';
+const winId = uid();
+const urlParams = new URLSearchParams(location.search);
+const receiveId = urlParams.get('receive');
+const isChildWin = !!receiveId;
+if (receiveId) history.replaceState(null, '', location.pathname);
+const chan = 'BroadcastChannel' in window ? new BroadcastChannel('pdfviewer-tabs') : null;
+const pendingOffers = new Map();     // offerId -> { tab, payload }
+function payloadOf(tab) {
+  if (tab === activeTab) commitEditor();
+  const st = tab === activeTab ? captureState() : tab.st;
+  return { origBytes: st.origBytes, fileName: st.fileName, fileHandle: st.fileHandle && st.fileHandle.kind === 'file' ? st.fileHandle : null,
+    annots: st.annots, importedRefs: st.importedRefs, bookmarks: st.bookmarks, bmOrig: st.bmOrig, undoStack: st.undoStack, redoStack: st.redoStack,
+    dirty: st.dirty, ocrWords: st.ocrWords, page: Math.max(0, st.curPageShown) };
+}
+function offerTab(tab, toWin) {
+  if (!chan) { toast('Ihr Browser unterstützt das Verschieben zwischen Fenstern nicht.'); return null; }
+  if (ocrRunning || printing) { toast('Bitte warten, bis die laufende Aktion beendet ist.'); return null; }
+  const offerId = uid(); const payload = payloadOf(tab);
+  pendingOffers.set(offerId, { tab, payload });
+  if (toWin) chan.postMessage({ type: 'offer', to: toWin, from: winId, offerId, payload });
+  setTimeout(() => { if (pendingOffers.has(offerId)) { pendingOffers.delete(offerId); toast('Das andere Fenster hat nicht geantwortet – der Tab bleibt hier.'); } }, 20000);
+  return offerId;
+}
+function moveToNewWindow(tab, x, y) {
+  const offerId = offerTab(tab, null); if (!offerId) return;
+  const w = Math.max(900, Math.round(window.outerWidth * 0.85)), h = Math.max(600, Math.round(window.outerHeight * 0.9));
+  let feat = `popup,width=${w},height=${h}`;
+  if (x != null) feat += `,left=${Math.max(0, Math.round(x - 150))},top=${Math.max(0, Math.round(y - 20))}`;
+  const win = window.open(location.pathname + '?receive=' + offerId, '_blank', feat);
+  if (!win) { pendingOffers.delete(offerId); toast('Das neue Fenster wurde blockiert. Bitte Pop-ups für diese Seite erlauben.', 5000); }
+}
+async function receivePayload(pl) {
+  await openBytes(pl.origBytes, pl.fileName, pl.fileHandle);
+  if (!pdf || fileName !== pl.fileName) throw new Error('Laden fehlgeschlagen');
+  annots = pl.annots || []; importedRefs = pl.importedRefs || new Map(); bookmarks = pl.bookmarks || []; bmOrig = pl.bmOrig || '[]';
+  undoStack = pl.undoStack || []; redoStack = pl.redoStack || []; ocrWords = pl.ocrWords || new Map(); selectedId = null; sel = null; bmSel = null;
+  for (const [pi, words] of ocrWords) if (pages[pi]) { pages[pi].words = words; pages[pi].wordsP = Promise.resolve(words); }
+  dirty = !!pl.dirty;
+  refreshAll(); drawBookmarks(); updateTitle();
+  scrollToPage(Math.min(pl.page || 0, pages.length - 1));
+}
+async function removeTabAfterMove(tab) {
+  if (!tabs.includes(tab)) return;
+  if (tab !== activeTab) activateTab(tab);
+  await closeDocument(true);
+  if (!tabs.length && isChildWin) window.close();
+}
+async function listOtherWindows() {
+  if (!chan) return [];
+  const found = new Map(); const reqId = uid();
+  const h = e => { const m = e.data; if (m.type === 'here' && m.to === winId && m.reqId === reqId) found.set(m.from, m); };
+  chan.addEventListener('message', h);
+  chan.postMessage({ type: 'hello', from: winId, reqId });
+  await new Promise(r => setTimeout(r, 250));
+  chan.removeEventListener('message', h);
+  return [...found.values()];
+}
+if (chan) chan.onmessage = async e => {
+  const m = e.data || {};
+  if (m.type === 'hello' && m.from !== winId) chan.postMessage({ type: 'here', to: m.from, from: winId, reqId: m.reqId, names: tabs.map(t => t === activeTab ? fileName : t.st?.fileName).filter(Boolean) });
+  else if (m.type === 'claim' && pendingOffers.has(m.offerId)) chan.postMessage({ type: 'offer', to: m.from, from: winId, offerId: m.offerId, payload: pendingOffers.get(m.offerId).payload });
+  else if (m.type === 'want' && m.to === winId) { const t = tabs.find(x => x.id === m.tab); if (t) { const id = offerTab(t, m.from); } }
+  else if (m.type === 'offer' && m.to === winId) {
+    try { await receivePayload(m.payload); chan.postMessage({ type: 'got', to: m.from, from: winId, offerId: m.offerId }); }
+    catch (err) { console.error(err); toast('Der Tab konnte nicht übernommen werden.'); }
+  }
+  else if (m.type === 'got' && m.to === winId) { const o = pendingOffers.get(m.offerId); if (o) { pendingOffers.delete(m.offerId); removeTabAfterMove(o.tab); } }
+};
+if (receiveId && chan) chan.postMessage({ type: 'claim', offerId: receiveId, from: winId });
+async function showTabMenu(t, x, y) {
+  closeMenus(); const M = $('menuTab'); M.innerHTML = '';
+  const item = (label, fn) => { const it = document.createElement('div'); it.className = 'mi'; it.innerHTML = '<span class="mt"></span>'; it.querySelector('.mt').textContent = label; it.onclick = () => { closeMenus(); fn(); }; M.appendChild(it); };
+  item('In neuem Fenster öffnen', () => moveToNewWindow(t, null, null));
+  const others = await listOtherWindows();
+  if (others.length) {
+    M.insertAdjacentHTML('beforeend', '<div class="sep"></div><div class="mh">In anderes Fenster verschieben</div>');
+    others.forEach((w, i) => item(w.names.length ? `Fenster ${i + 1}: ${w.names.slice(0, 2).join(', ')}${w.names.length > 2 ? ' …' : ''}` : `Fenster ${i + 1} (leer)`, () => offerTab(t, w.from)));
+  }
+  M.insertAdjacentHTML('beforeend', '<div class="sep"></div>');
+  item('Schließen', () => closeTab(t));
+  M.classList.remove('hidden');
+  M.style.left = Math.min(x, window.innerWidth - M.offsetWidth - 8) + 'px'; M.style.top = Math.min(y, window.innerHeight - M.offsetHeight - 8) + 'px';
+}
+// Tab-Drop: innerhalb des Fensters umsortieren, aus anderem Fenster übernehmen
+function tabDropTarget(e) {
+  const el = e.target.closest?.('.tab'); if (!el) return null;
+  const r = el.getBoundingClientRect(); return { el, after: e.clientX > r.left + r.width / 2 };
+}
+window.addEventListener('dragover', e => {
+  if (!e.dataTransfer?.types?.includes(TAB_MIME)) return;
+  e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+  document.body.classList.add('tabdrop');
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('drop-before', 'drop-after'));
+  const d = tabDropTarget(e); if (d) d.el.classList.add(d.after ? 'drop-after' : 'drop-before');
+});
+window.addEventListener('dragleave', e => { if (e.dataTransfer?.types?.includes(TAB_MIME) && !e.relatedTarget) { document.body.classList.remove('tabdrop'); document.querySelectorAll('.tab').forEach(x => x.classList.remove('drop-before', 'drop-after')); } });
+window.addEventListener('drop', e => {
+  if (!e.dataTransfer?.types?.includes(TAB_MIME)) return;
+  e.preventDefault(); document.body.classList.remove('tabdrop');
+  const d = tabDropTarget(e); document.querySelectorAll('.tab').forEach(x => x.classList.remove('drop-before', 'drop-after'));
+  let info; try { info = JSON.parse(e.dataTransfer.getData(TAB_MIME)); } catch { return; }
+  if (info.win === winId) {
+    if (!d) return;
+    const src = tabs.find(x => x.id === info.tab), tgt = tabs.find(x => x.id === d.el.dataset.tab);
+    if (!src || !tgt || src === tgt) return;
+    tabs.splice(tabs.indexOf(src), 1); tabs.splice(tabs.indexOf(tgt) + (d.after ? 1 : 0), 0, src); drawTabs();
+  } else if (chan) chan.postMessage({ type: 'want', to: info.win, from: winId, tab: info.tab });
+});
 async function closeTab(t) {
   if (t !== activeTab) { activateTab(t); if (t !== activeTab) return; }
   await closeDocument();
@@ -1894,10 +2025,10 @@ async function save(as) {
   } catch (e) { console.error(e); toast('Speichern fehlgeschlagen: ' + (e.message || e), 5000); }
   finally { $('loading').classList.remove('show'); }
 }
-async function closeDocument() {
+async function closeDocument(force) {
   if (!pdf || ocrRunning || printing) return;
   commitEditor();
-  if (dirty && !confirm(`„${fileName}“ enthält ungespeicherte Änderungen. Trotzdem schließen?`)) return;
+  if (!force && dirty && !confirm(`„${fileName}“ enthält ungespeicherte Änderungen. Trotzdem schließen?`)) return;
   if (observer) observer.disconnect();
   if (thumbObserver) thumbObserver.disconnect();
   thumbGen++; thumbQueue = [];
@@ -1908,7 +2039,7 @@ async function closeDocument() {
   if (tabs.length) activateTab(tabs[Math.min(Math.max(0, i), tabs.length - 1)]);
   else showEmptyUI();
 }
-$('btnClose').onclick = closeDocument;
+$('btnClose').onclick = () => closeDocument();
 
 /* ===== Drucken ===== */
 let printing = false, printUrls = [];
@@ -2031,7 +2162,7 @@ if (desk) {
   desk.ready();
 }
 updateToolUI();
-window.__viewer = { get annots() { return annots; }, get pages() { return pages; }, buildPdf, openBytes, setTool, get sel() { return sel; }, get scale() { return scale; }, get bookmarks() { return bookmarks; }, get tabs() { return tabs; }, activateTab, closeTab, get fileName() { return fileName; }, printDoc, runOcr, ocrPage, addBookmark, moveBookmark, startRename };
+window.__viewer = { get annots() { return annots; }, get pages() { return pages; }, buildPdf, openBytes, setTool, get sel() { return sel; }, get scale() { return scale; }, get bookmarks() { return bookmarks; }, winId, moveToNewWindow, offerTab, get tabs() { return tabs; }, activateTab, closeTab, get fileName() { return fileName; }, printDoc, runOcr, ocrPage, addBookmark, moveBookmark, startRename };
 </script>
 </body>
 </html>

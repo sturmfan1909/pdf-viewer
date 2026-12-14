@@ -1,5 +1,5 @@
 // Offline-Speicher: App-Dateien werden zwischengespeichert und im Hintergrund aktualisiert.
-const CACHE = 'pdf-viewer-v11';
+const CACHE = 'pdf-viewer-v12';
 const FILES = ['./', './index.html', './manifest.webmanifest', './lib/pdf.min.mjs', './lib/pdf.worker.min.mjs',
   './lib/pdf-lib.esm.min.js', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
